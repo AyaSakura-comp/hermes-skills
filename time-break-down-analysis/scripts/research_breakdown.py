@@ -168,6 +168,9 @@ def analyse(events, trace, watch):
     searches = [(starts[j['key']]['attempt'], starts[j['key']]['engine'], starts[j['key']]['t'], j['t'])
                 for j in trace if j['ev'] == 'search_end' and j['key'] in starts]
     crawls = [(starts[j['key']]['t'], j['t']) for j in trace if j['ev'] == 'crawl_end' and j['key'] in starts]
+    page_events = [j for j in trace if j['ev'] == 'page']
+    fetched = [j for j in page_events if j.get('ok') and j.get('chars', 0) > 200]   # real page text came back
+    used = [j for j in page_events if j.get('passages_after', 0) > j.get('passages_before', 0)]   # a passage went into the evidence
     frames = [(j['t'], j['chars']) for j in trace if j['ev'] == 'frame' and j.get('type') == 'progress']
     deliver = next((j['t'] for j in trace if j['ev'] == 'deliver_start'), None)
     job_end = next((j['t'] for j in trace if j['ev'] == 'job_end'), None)
@@ -267,7 +270,8 @@ def analyse(events, trace, watch):
         'call_s': round(call['end'] - call['start'], 2),
         'search_lead_s': round(tool['start'] - job_start, 2),
         'search_s': round(sw[1] - sw[0], 2), 'searches': len(searches),
-        'crawl_s': round(cw[1] - cw[0], 2), 'pages': len(crawls),
+        'crawl_s': round(cw[1] - cw[0], 2), 'pages': len(crawls), 'pages_fetched': len(fetched), 'pages_used': len(used),
+        'fetched_chars': sum(j.get('chars', 0) for j in fetched),
         'tool_s': round(tool['end'] - tool['start'], 2),
         'evidence_chars': frames[-1][1] if frames else 0,
         'warms': [{'read': r['read'], 'reused': r['reused'], 'start': rel(r['start']), 'end': rel(r['end'])} for r in warms],
@@ -292,7 +296,9 @@ def report(out: Path, results, meta):
     rows = [
         ('模型寫 research 呼叫', lambda m: f"{m['call_s']:.1f}"),
         ('搜尋（比工具早開始）', lambda m: f"{m['search_s']:.1f}（早 {m['search_lead_s']:.1f}）"),
-        ('crawl', lambda m: f"{m['crawl_s']:.1f}（{m['pages']} 頁）"),
+        ('crawl 時間', lambda m: f"{m['crawl_s']:.1f}"),
+        ('頁數：嘗試 / 抓到 / 用進 evidence', lambda m: f"{m['pages']} / {m.get('pages_fetched', '?')} / {m.get('pages_used', '?')}"),
+        ('evidence 字數', lambda m: str(m['evidence_chars'])),
         ('預填次數（共讀 token）', lambda m: f"{len(m['warms'])}（{sum(w['read'] for w in m['warms'])}）"),
         ('預填和 crawl 重疊', lambda m: f"{m['warm_crawl_overlap_s']:.1f}"),
         ('工具結束後等預填', lambda m: f"{m['pin_wait_s']:.1f}"),
