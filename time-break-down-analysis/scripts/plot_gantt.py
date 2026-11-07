@@ -151,7 +151,7 @@ def plot_multiversion_comparison(versions: List[Dict[str, Any]], title: str, out
     axes[-1].set_xlabel("Elapsed Time (Seconds)", fontsize=11, fontweight='bold')
     fig.suptitle(title, fontsize=14, fontweight='bold', y=0.995)
     plt.tight_layout()
-    plt.subplots_adjust(top=0.94)
+    plt.subplots_adjust(top=1 - 0.75 / fig.get_figheight())  # room for the suptitle at any number of panels
     plt.savefig(output_path, dpi=220)
     plt.close()
     print(f"✅ Multi-version comparison chart saved to: {output_path}")
