@@ -1,6 +1,6 @@
 ---
 name: time-break-down-analysis
-description: 時間拆解分析（Time Breakdown）與多軌甘特圖。只要使用者提到 time break down、time breakdown、timebreakdown、時間拆解、耗時拆解、時間分布、每一步花多久、哪一步最慢等任何「時間怎麼分」的字眼，就一定要用這個 skill，並且一定要用 scripts/plot_gantt.py 畫出甘特圖（X 軸時間、Y 軸動作）交付，不能只給文字表格。也用於分析系統效能、解構管線延遲、定位瓶頸、A/B/C/D 漸進式優化與 /time-break-down-analysis 指令；涵蓋 Agent、LLM 推論、瀏覽器／computer-use 自動化、RAG 與後端系統。
+description: 時間拆解分析（Time Breakdown）與多軌甘特圖。只要使用者提到 time break down、time breakdown、timebreakdown、時間拆解、耗時拆解、時間分布、每一步花多久、哪一步最慢等任何「時間怎麼分」的字眼，就一定要用這個 skill，並且一定要用 scripts/plot_gantt.py 畫出甘特圖（X 軸時間、Y 軸動作）交付，不能只給文字表格。也用於分析系統效能、解構管線延遲、定位瓶頸、A/B/C/D 漸進式優化與 /time-break-down-analysis 指令；涵蓋 Agent、LLM 推論、瀏覽器／computer-use 自動化、RAG 與後端系統。要拆 pi 的 research（搜尋）工具時，直接跑 scripts/research_breakdown.py，一個指令就量完並畫好圖。
 version: 1.1.0
 author: Antigravity & User Pair-Programming Methodology
 license: MIT
@@ -44,6 +44,36 @@ metadata:
 5. **交付**：先寫一句結論（最大的時間花在哪裡、占幾 %），附上依類別加總的小表，再附圖。在 Piweb／Discord 這類介面要用 `[[file: /absolute/path/gantt.png]]` 的格式附檔。
 
 ---
+
+## 🔎 pi 的 research（搜尋）time breakdown：一個指令量完
+
+使用者要看 research／搜尋／查資料的 time breakdown，或想知道「預填有沒有跟 crawl 重疊」「工具結束後要等多久才出第一個字」時，不要自己拼資料，直接跑：
+
+```bash
+python3 ~/.pi/agent/skills/time-break-down-analysis/scripts/research_breakdown.py --preset
+python3 ~/.pi/agent/skills/time-break-down-analysis/scripts/research_breakdown.py -q "使用者給的問題" -q "第二個問題"
+```
+
+- **用 bash 工具跑，timeout 給 1200 秒。** 每題約 40 秒，另有 30 秒熱身。`--preset` 是 5 種標準搜尋：活動、數據、交通、產品比較、英文。
+- **常用選項：**
+  - `--thinking low|off|medium|high`：預設 low。
+  - `--model provider/id`：預設用 settings 的預設模型。
+  - `--retries N`：被插隊的那題重跑幾次，預設 1。
+  - `--no-warmup`：跳過熱身。
+- **它做的事：** 用 `pi -p` 實際跑每一題。pi 跑在獨立的 agent 目錄，瀏覽器 worker 則是另開一個掛著計時探針的（有自己的 socket、Chrome profile 和 Xvfb），不會動到正式的 worker 和已登入的 profile。量測期間同時記錄 Strata 的 engine log 和 trie log，最後把 pi、搜尋與 crawl、Strata 三邊的時間線對齊。
+- **Strata 被插隊時：** 期間有其他 client 用 Strata，那一題會自動重跑；重跑後仍被插隊，summary 會註明。
+- **模型不是 Strata 時：** 沒有伺服器那幾條，只剩 pi 和瀏覽器的時間。
+- **輸出位置：** 指令最後會印出 `~/.cache/research-tb/<時間>/` 裡的：
+  - `summary.md`：每題一欄的表格加註記；
+  - `gantt-compare.png`：各題並排比較；
+  - `gantt-<題>.png`：各題的詳細時間線；
+  - `metrics.json`：原始數字。
+- **交付：** 照上面第 4、5 點，先打開 PNG 看一遍。結論先講最大的時間花在哪裡（通常是回答輸出）以及「工具結束到第一個字」幾秒，再貼 summary 表格，最後用 `[[file: /絕對路徑]]` 附上比較圖和各題的圖。
+- **看圖重點：**
+  - 綠色的預填 warm 有沒有落在 crawl 期間；
+  - 「等預填做完才送回答」那條有多長；
+  - 回答讀了幾個 token：幾百個代表預填有接上，幾千個代表 evidence 大多由回答自己讀；
+  - 有沒有「其他 client 的請求」那條。
 
 ## 🧭 一、 核心工程哲學 (The Engineering Philosophy)
 
