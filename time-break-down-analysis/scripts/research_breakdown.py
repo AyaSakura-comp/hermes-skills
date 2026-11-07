@@ -277,6 +277,7 @@ def analyse(events, trace, watch):
         'answer_read_tokens': final[0]['read'] if final else None,
         'answer_ttft_s': round(answer['first'] - answer['start'], 2),
         'ttft_after_tool_s': round(answer['first'] - tool['end'], 2),
+        'first_token_s': rel(answer['first']),
         'answer_decode_s': round(answer['end'] - answer['first'], 2),
         'total_s': rel(answer['end']),
         'other_client_requests': [{'tokens': r['total'], 'start': rel(r['start']), 'end': rel(r['end'])} for r in others],
@@ -298,7 +299,8 @@ def report(out: Path, results, meta):
         ('多一輪工具呼叫', lambda m: f"{m['extra_turn_s']:.1f}" if m['extra_turn_s'] else '—'),
         ('回答讀幾個 token', lambda m: str(m['answer_read_tokens'] or '?')),
         ('回答第一個字要等', lambda m: f"{m['answer_ttft_s']:.1f}"),
-        ('**工具結束到第一個字**', lambda m: f"**{m['ttft_after_tool_s']:.1f}**"),
+        ('工具結束到第一個字', lambda m: f"{m['ttft_after_tool_s']:.1f}"),
+        ('**送出到第一個 token**', lambda m: f"**{m['first_token_s']:.1f}**"),
         ('回答輸出', lambda m: f"{m['answer_decode_s']:.1f}"),
         ('總時間', lambda m: f"{m['total_s']:.1f}"),
     ]
@@ -328,7 +330,7 @@ def report(out: Path, results, meta):
     for name, m in ok:
         plot_lane_gantt(m['spans'], f"{name} research time breakdown ({m['total_s']:.1f}s)", str(out / f'gantt-{name}.png'), LEGEND)
     if ok:
-        versions = [{'name': f"{name} — 總 {m['total_s']:.1f}s，工具結束→第一個字 {m['ttft_after_tool_s']:.1f}s", 'spans': m['summary']}
+        versions = [{'name': f"{name} — 送出→第一個 token {m['first_token_s']:.1f}s，總 {m['total_s']:.1f}s", 'spans': m['summary']}
                     for name, m in ok]
         plot_multiversion_comparison(versions, f"research time breakdown（{meta['model']}，thinking {meta['thinking']}）",
                                      str(out / 'gantt-compare.png'))
