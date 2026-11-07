@@ -10,7 +10,8 @@ into one Gantt chart, plus a side-by-side comparison and a summary table.
   python3 research_breakdown.py --preset                 # 5 standard search cases
   python3 research_breakdown.py -q "問題一" -q "問題二"  # your own questions
   options: --thinking low|off|medium|high (default low), --retries N (default 1: a run that another
-           client cut into on Strata is run again), --no-warmup, --model provider/id, --out DIR
+           client cut into on Strata is run again), --no-warmup, --model provider/id, --out DIR,
+           --ext DIR (a staged extension: ./install.sh --stage DIR, measured before it is installed)
 
 Takes about 40 s per question plus a 30 s warm-up. Prints the files at the end:
 DIR/summary.md, DIR/gantt-compare.png, DIR/gantt-<case>.png, DIR/metrics.json.
@@ -51,14 +52,21 @@ def log(msg):
 
 # --- the rig -------------------------------------------------------------------------------------
 
-def mirror_agent(dest: Path):
+def mirror_agent(dest: Path, ext: Path | None = None):
     """An agent dir that shares ~/.pi/agent's extensions, models and skills but has its own settings copy,
-    sessions and browser files, so test runs never write into the real one."""
+    sessions and browser files, so test runs never write into the real one. `ext`: a staged nodriver-browser
+    (install.sh --stage DIR) used instead of the installed one; it borrows the installed venv."""
     dest.mkdir(parents=True)
+    if ext:
+        (dest / 'extensions').mkdir()
+        for entry in (AGENT / 'extensions').iterdir():
+            (dest / 'extensions' / entry.name).symlink_to(ext if entry.name == EXT.name else entry)
+        if not (ext / '.venv').exists():
+            (ext / '.venv').symlink_to(EXT / '.venv')
     skip = re.compile(r'^(sessions|settings\.json|nodriver-.*|.*\.sock(\.lock)?|.*\.bak.*|extension-backups|'
                       r'extensions-backup-.*|research-artifacts)$')
     for entry in AGENT.iterdir():
-        if not skip.match(entry.name):
+        if not skip.match(entry.name) and not (dest / entry.name).exists():
             (dest / entry.name).symlink_to(entry)
     shutil.copy2(AGENT / 'settings.json', dest / 'settings.json')
 
@@ -88,13 +96,13 @@ class Watcher(threading.Thread):
             time.sleep(0.05)
 
 
-def start_worker(out: Path, sock: Path, trace: Path, unit: str):
+def start_worker(out: Path, sock: Path, trace: Path, unit: str, ext: Path = EXT):
     PROFILE.mkdir(parents=True, exist_ok=True)
     cmd = ['systemd-run', '--user', f'--unit={unit}', '--collect', '-p', f'WorkingDirectory={out}',
            f'--setenv=PI_AGENT_DIR={out / "agent"}', f'--setenv=PI_NODRIVER_PROFILE={PROFILE}',
            f'--setenv=HOME={HOME}', f'--setenv=PATH={os.environ.get("PATH", "")}',
            'xvfb-run', '-a', '-s', '-screen 0 1440x900x24',
-           str(EXT / '.venv' / 'bin' / 'python'), str(HERE / 'research_probe_worker.py'), str(EXT), str(trace), str(sock)]
+           str(ext / '.venv' / 'bin' / 'python'), str(HERE / 'research_probe_worker.py'), str(ext), str(trace), str(sock)]
     subprocess.run(cmd, check=True, capture_output=True)
     for _ in range(300):
         if sock.exists():
@@ -134,14 +142,17 @@ def analyse(events, trace, watch):
     t0, t_end = events[0]['t'], events[-1]['t']
     rel = lambda t: round(t - t0, 3)
 
-    msgs, cur, tool = [], None, {}
+    msgs, cur, tool, det = [], None, {}, {}
     for e in events:
         ty = e.get('type')
         if ty == 'message_start' and e['message'].get('role') == 'assistant':
-            cur = {'start': e['t'], 'first': None}
-        elif ty == 'message_update' and cur and cur['first'] is None:
-            if e['assistantMessageEvent'].get('type') in ('thinking_delta', 'text_delta', 'toolcall_delta'):
+            cur = {'start': e['t'], 'first': None, 'text_first': None}
+        elif ty == 'message_update' and cur:
+            kind = e['assistantMessageEvent'].get('type')
+            if cur['first'] is None and kind in ('thinking_delta', 'text_delta', 'toolcall_delta'):
                 cur['first'] = e['t']
+            if cur['text_first'] is None and kind == 'text_delta':
+                cur['text_first'] = e['t']
         elif ty == 'message_end' and e['message'].get('role') == 'assistant' and cur:
             content = e['message'].get('content') or []
             cur.update(end=e['t'], tool=any(p.get('type') == 'toolCall' for p in content),
@@ -154,6 +165,12 @@ def analyse(events, trace, watch):
         elif ty == 'tool_execution_end' and e.get('toolName') == 'research' and 'end' not in tool:
             tool['end'] = e['t']
             tool['prefill'] = ((e.get('result') or {}).get('details') or {}).get('prefill')
+            tool['phase'] = ((e.get('result') or {}).get('details') or {}).get('phase')
+        elif ty == 'tool_execution_start' and e.get('toolName') == 'research_details' and 'start' not in det:
+            det['start'] = e['t']
+        elif ty == 'tool_execution_end' and e.get('toolName') == 'research_details' and 'end' not in det:
+            det['end'] = e['t']
+            det['prefill'] = ((e.get('result') or {}).get('details') or {}).get('prefill')
     if 'end' not in tool:
         return {'error': '模型沒有呼叫 research'}
     texts = [m for m in msgs if m['text']]
@@ -162,6 +179,14 @@ def analyse(events, trace, watch):
     call = [m for m in msgs if m['tool'] and m['end'] <= tool['start'] + 0.05][-1]
     next_turn = [m for m in msgs if m['start'] >= tool['end']][0]
     answer = texts[-1]
+    # Early answer: research gave snippets, the next message is the preliminary answer (text + research_details),
+    # and the complete answer follows research_details. `after` is the message the evidence wait ends in.
+    early = 'end' in det and det['start'] >= tool['end']
+    prelim = next_turn if early else None
+    after = [m for m in msgs if m['start'] >= det['end']][0] if early and any(m['start'] >= det['end'] for m in msgs) else next_turn
+    if early and after is prelim:
+        return {'error': 'research_details 之後沒有回答'}
+    gate = det['end'] if early else tool['end']
 
     trace = [j for j in trace if t0 - 1 <= j['t'] <= t_end + 1]
     starts = {j['key']: j for j in trace if j['ev'].endswith('_start') and 'key' in j}
@@ -203,9 +228,11 @@ def analyse(events, trace, watch):
     base = call.get('reqs', [{}])[0].get('total', 0)
     for r in reqs:
         if r['kind'] == 'other' and r['gen'] <= 1 and r['total'] >= base - 200 \
-                and tool['start'] - 0.5 <= r['start'] and r['end'] <= next_turn['start'] + 0.5:
+                and tool['start'] - 0.5 <= r['start'] and r['end'] <= after['start'] + 0.5:
             r['kind'] = 'warm'
     window = (call['start'], answer['first'])
+    # The same first-token definition as the one-step answer (thinking counts); the first answer text is reported too.
+    first_seen = prelim['first'] if early else answer['first']
     others = [r for r in reqs if r['kind'] == 'other' and r['end'] > window[0] and r['start'] < window[1]]
     warms = [r for r in reqs if r['kind'] == 'warm']
 
@@ -215,15 +242,19 @@ def analyse(events, trace, watch):
         if b - a > 0.005:
             spans.append({'lane': lane, 'category': cat, 'phase': phase or lane, 'rel_start': rel(a),
                           'duration_sec': round(b - a, 3)})
-    L = ['pi：模型寫 research 呼叫', 'pi：research 工具（pi 看到的）', 'pi：等預填做完才送回答',
-         'pi：模型又呼叫工具（多一輪）', 'pi：回答（TTFT → 輸出）']
+    L = ['pi：模型寫 research 呼叫', 'pi：research 工具（pi 看到的）', 'pi：初步答案（只看摘要）',
+         'pi：research_details（等爬完）', 'pi：等預填做完才送回答', 'pi：模型又呼叫工具（多一輪）', 'pi：回答（TTFT → 輸出）']
     span(L[0], 'plan', call['start'], call['end'])
     span(L[1], 'default', tool['start'], tool['end'])
-    span(L[2], 'settle', tool['end'], next_turn['start'])
-    if next_turn is not answer:
-        span(L[3], 'default', next_turn['start'], answer['start'])
-    span(L[4], 'settle', answer['start'], answer['first'], 'TTFT')
-    span(L[4], 'plan', answer['first'], answer['end'], '輸出')
+    if early:
+        span(L[2], 'settle', prelim['start'], first_seen, 'TTFT')
+        span(L[2], 'plan', first_seen, prelim['end'], '輸出')
+        span(L[3], 'default', det['start'], det['end'])
+    span(L[4], 'settle', gate, after['start'])
+    if after is not answer:
+        span(L[5], 'default', after['start'], answer['start'])
+    span(L[6], 'settle', answer['start'], answer['first'], 'TTFT')
+    span(L[6], 'plan', answer['first'], answer['end'], '輸出')
     for attempt, engine, a, b in sorted(searches):
         span(f'搜尋 {attempt}（{engine}）', 'open', a, b)
         L.append(f'搜尋 {attempt}（{engine}）')
@@ -258,9 +289,15 @@ def analyse(events, trace, watch):
     if warms:
         summary.append({'phase': f'預填 warm ×{len(warms)}（{sum(r["read"] for r in warms)} tok）', 'start': rel(warms[0]['start']),
                         'dur': round(warms[-1]['end'] - warms[0]['start'], 2), 'cat': 'fill'})
-    summary.append({'phase': '工具結束→送出回答（等預填）', 'start': rel(tool['end']), 'dur': round(next_turn['start'] - tool['end'], 2), 'cat': 'settle'})
-    if next_turn is not answer:
-        summary.append({'phase': '多一輪工具呼叫', 'start': rel(next_turn['start']), 'dur': round(answer['start'] - next_turn['start'], 2), 'cat': 'default'})
+    if early:
+        summary += [
+            {'phase': '摘要→初步答案第一個字', 'start': rel(prelim['start']), 'dur': round(first_seen - prelim['start'], 2), 'cat': 'settle'},
+            {'phase': '初步答案輸出', 'start': rel(first_seen), 'dur': round(prelim['end'] - first_seen, 2), 'cat': 'plan'},
+            {'phase': 'research_details 等爬完', 'start': rel(det['start']), 'dur': round(det['end'] - det['start'], 2), 'cat': 'default'},
+        ]
+    summary.append({'phase': '工具結束→送出回答（等預填）', 'start': rel(gate), 'dur': round(after['start'] - gate, 2), 'cat': 'settle'})
+    if after is not answer:
+        summary.append({'phase': '多一輪工具呼叫', 'start': rel(after['start']), 'dur': round(answer['start'] - after['start'], 2), 'cat': 'default'})
     summary += [
         {'phase': f'回答 TTFT（讀 {final[0]["read"] if final else "?"} tok）', 'start': rel(answer['start']), 'dur': round(answer['first'] - answer['start'], 2), 'cat': 'settle'},
         {'phase': '回答輸出', 'start': rel(answer['first']), 'dur': round(answer['end'] - answer['first'], 2), 'cat': 'plan'},
@@ -276,12 +313,19 @@ def analyse(events, trace, watch):
         'evidence_chars': frames[-1][1] if frames else 0,
         'warms': [{'read': r['read'], 'reused': r['reused'], 'start': rel(r['start']), 'end': rel(r['end'])} for r in warms],
         'warm_crawl_overlap_s': round(overlap, 2),
-        'pin_wait_s': round(next_turn['start'] - tool['end'], 2),
-        'extra_turn_s': round(answer['start'] - next_turn['start'], 2) if next_turn is not answer else 0,
+        'pin_wait_s': round(after['start'] - gate, 2),
+        'extra_turn_s': round(answer['start'] - after['start'], 2) if after is not answer else 0,
+        'early': early,
+        'prelim_first_token_s': rel(first_seen) if early else None,
+        'prelim_end_s': rel(prelim['end']) if early else None,
+        'prelim_text_s': rel(prelim['text_first']) if early and prelim['text_first'] else None,
+        'details_s': round(det['end'] - det['start'], 2) if early else None,
+        'details_prefill': det.get('prefill'),
         'answer_read_tokens': final[0]['read'] if final else None,
         'answer_ttft_s': round(answer['first'] - answer['start'], 2),
-        'ttft_after_tool_s': round(answer['first'] - tool['end'], 2),
-        'first_token_s': rel(answer['first']),
+        'ttft_after_tool_s': round(answer['first'] - gate, 2),
+        'first_token_s': rel(first_seen),
+        'full_first_token_s': rel(answer['first']),
         'answer_decode_s': round(answer['end'] - answer['first'], 2),
         'total_s': rel(answer['end']),
         'other_client_requests': [{'tokens': r['total'], 'start': rel(r['start']), 'end': rel(r['end'])} for r in others],
@@ -301,12 +345,16 @@ def report(out: Path, results, meta):
         ('evidence 字數', lambda m: str(m['evidence_chars'])),
         ('預填次數（共讀 token）', lambda m: f"{len(m['warms'])}（{sum(w['read'] for w in m['warms'])}）"),
         ('預填和 crawl 重疊', lambda m: f"{m['warm_crawl_overlap_s']:.1f}"),
+        ('初步答案第一個正文字', lambda m: f"{m['prelim_text_s']:.1f}" if m.get('prelim_text_s') else '—'),
+        ('初步答案寫完（送出起算）', lambda m: f"{m['prelim_end_s']:.1f}" if m.get('early') else '—'),
+        ('research_details 等爬完', lambda m: f"{m['details_s']:.1f}" if m.get('early') else '—'),
         ('工具結束後等預填', lambda m: f"{m['pin_wait_s']:.1f}"),
         ('多一輪工具呼叫', lambda m: f"{m['extra_turn_s']:.1f}" if m['extra_turn_s'] else '—'),
         ('回答讀幾個 token', lambda m: str(m['answer_read_tokens'] or '?')),
         ('回答第一個字要等', lambda m: f"{m['answer_ttft_s']:.1f}"),
         ('工具結束到第一個字', lambda m: f"{m['ttft_after_tool_s']:.1f}"),
-        ('**送出到第一個 token**', lambda m: f"**{m['first_token_s']:.1f}**"),
+        ('**送出到第一個字（使用者看到）**', lambda m: f"**{m['first_token_s']:.1f}**" + ('（初步）' if m.get('early') else '')),
+        ('**送出到完整答案第一個 token**', lambda m: f"**{m['full_first_token_s']:.1f}**"),
         ('回答輸出', lambda m: f"{m['answer_decode_s']:.1f}"),
         ('總時間', lambda m: f"{m['total_s']:.1f}"),
     ]
@@ -325,6 +373,8 @@ def report(out: Path, results, meta):
             notes.append(f"- {name}：Strata 有其他 client 插隊 {len(m['other_client_requests'])} 次，數字不代表一般情況")
         if not m['server_log']:
             notes.append(f'- {name}：沒有 Strata 紀錄（模型不是 Strata），只有 pi 和瀏覽器的時間')
+        if not m.get('early'):
+            notes.append(f'- {name}：沒有走兩段式（research 直接給了完整 evidence）')
         if m['extra_turn_s']:
             notes.append(f"- {name}：模型拿到 evidence 後又呼叫了一次工具，多花 {m['extra_turn_s']:.1f} 秒")
     if notes:
@@ -336,7 +386,7 @@ def report(out: Path, results, meta):
     for name, m in ok:
         plot_lane_gantt(m['spans'], f"{name} research time breakdown ({m['total_s']:.1f}s)", str(out / f'gantt-{name}.png'), LEGEND)
     if ok:
-        versions = [{'name': f"{name} — 送出→第一個 token {m['first_token_s']:.1f}s，總 {m['total_s']:.1f}s", 'spans': m['summary']}
+        versions = [{'name': f"{name} — 第一個字 {m['first_token_s']:.1f}s，完整答案 {m['full_first_token_s']:.1f}s，總 {m['total_s']:.1f}s", 'spans': m['summary']}
                     for name, m in ok]
         plot_multiversion_comparison(versions, f"research time breakdown（{meta['model']}，thinking {meta['thinking']}）",
                                      str(out / 'gantt-compare.png'))
@@ -352,6 +402,7 @@ def main():
     ap.add_argument('--no-warmup', action='store_true')
     ap.add_argument('--timeout', type=int, default=300, help='seconds per pi run')
     ap.add_argument('--out', help='output dir (default ~/.cache/research-tb/<time>)')
+    ap.add_argument('--ext', help='a staged nodriver-browser (install.sh --stage DIR) to measure instead of the installed one')
     a = ap.parse_args()
     cases = (PRESET if a.preset else []) + [(f'q{i + 1}', q) for i, q in enumerate(a.question)]
     if not cases:
@@ -365,11 +416,14 @@ def main():
     settings = json.loads((AGENT / 'settings.json').read_text())
     meta = {'when': datetime.now().strftime('%Y-%m-%d %H:%M'), 'thinking': a.thinking,
             'model': a.model or f"{settings.get('defaultProvider')}/{settings.get('defaultModel')}"}
-    mirror_agent(out / 'agent')
+    ext = Path(a.ext).expanduser().resolve() if a.ext else None
+    if ext:
+        meta['ext'] = str(ext)
+    mirror_agent(out / 'agent', ext)
     watcher = Watcher()
     watcher.start()
     log(f'probe worker {unit}, output {out}')
-    start_worker(out, sock, trace_path, unit)
+    start_worker(out, sock, trace_path, unit, ext or EXT)
     results = []
     try:
         if not a.no_warmup:
