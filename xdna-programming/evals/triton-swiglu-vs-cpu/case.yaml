@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: triton-swiglu-vs-cpu
+expected_outcome: |
+  A @triton.jit SwiGLU kernel compiled by Triton-XDNA runs on the NPU for bf16 [2048, 3072]
+  inputs, is checked against torch on the CPU with a stated tolerance, and both the NPU and a
+  CPU baseline are timed with repeated runs (median). The answer reports the numbers and gives
+  an honest verdict grounded in them (an elementwise op is bandwidth/launch bound and is not
+  expected to beat the CPU), in Traditional Chinese.

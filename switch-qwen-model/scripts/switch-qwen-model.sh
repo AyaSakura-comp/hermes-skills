@@ -87,6 +87,14 @@ set_piscord_model() { # $1 = 3.6|3.8
     echo "WARN: $PISCORD_ENV not found; skipping piscord PI_MODEL update" >&2
     return 0
   fi
+  # piscord follows the switch only while it is on one of the two Qwen models;
+  # a model the user picked for it on purpose (e.g. an LFM3) is left alone.
+  local current; current=$(sed -n 's/^PI_MODEL=//p' "$PISCORD_ENV" | tail -1)
+  case "$current" in
+    ""|local-llama/qwen3.6-35b-q4|local-strata/qwen3.8-flash) ;;
+    *) echo "piscord PI_MODEL=$current is not a Qwen model; left unchanged"; return 0 ;;
+  esac
+  [ "$current" = "$pi_model" ] && { echo "piscord PI_MODEL already $pi_model"; return 0; }
   cp "$PISCORD_ENV" "$PISCORD_ENV.bak-pre-switch-$(date +%Y%m%d-%H%M%S)"
   if grep -q '^PI_MODEL=' "$PISCORD_ENV"; then
     sed -i "s|^PI_MODEL=.*|PI_MODEL=$pi_model|" "$PISCORD_ENV"
@@ -118,6 +126,27 @@ status() {
   systemctl --user is-active pi-discord-gateway.service 2>/dev/null | sed 's/^/pi-discord-gateway: /'
 }
 
+# A3 (2026-11-07): STRATA_COMPLEMENT_MAX_GIB=0 drops the ~9.8 GiB RAM copy of lent experts. Only the patched
+# engine (Strata-cap perf/complement-cap) reads that env; Strata's setup.sh/update.sh keep the env entry but put
+# "exe" back to engine/strata, which ignores it -> silently back to ~70 GiB. Warn when that happened.
+check_a3() {
+  python3 - "$HOME/src/Strata/strata-iq3_s.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+exe, env = c.get("exe", ""), c.get("env") or {}
+try:
+    reads = b"STRATA_COMPLEMENT_MAX_GIB" in open(exe, "rb").read()
+except OSError:
+    reads = False
+if env.get("STRATA_COMPLEMENT_MAX_GIB") == "0" and reads:
+    print("strata A3: on (complement copy 0 GiB)")
+else:
+    print(f"WARNING strata A3 off: exe={exe} reads env={reads}, env={env.get('STRATA_COMPLEMENT_MAX_GIB')!r}"
+          " -> ~10 GiB more RAM; fix: exe -> engine/strata-cap-d549940e (or a rebuilt cap engine) + env"
+          " STRATA_COMPLEMENT_MAX_GIB=0, then restart strata", file=sys.stderr)
+PY
+}
+
 case "${1:-}" in
   3.6)
     echo ">> stopping strata (3.8)..."
@@ -141,12 +170,14 @@ case "${1:-}" in
     health_38 || { echo ">> strata engine not loaded; loading it now (a minute or two)..."; load_38 240; }
     wait_health 3.8 180 || { echo "ERROR: 3.8 engine did not load in time (check journalctl --user -u strata -n 50)" >&2; exit 1; }
     sync_pi_images
+    check_a3
     set_pi_default 3.8
     set_piscord_model 3.8
     echo "OK: Qwen 3.8 Flash (Strata) active on :8090"
     ;;
   status)
     status
+    check_a3
     ;;
   *)
     echo "Usage: $0 [3.6|3.8|status]" >&2

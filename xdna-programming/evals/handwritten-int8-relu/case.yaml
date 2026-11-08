@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: handwritten-int8-relu
+expected_outcome: |
+  A hand-written NPU op (an IRON design using all 32 compute cores plus a Peano-compiled C++
+  kernel, no Triton) applies ReLU to 8M int8 values on the NPU, the output is verified
+  bit-exact against the CPU, and the per-launch time is measured over repeated launches and
+  reported (with the context of the launch overhead / bandwidth), in Traditional Chinese.

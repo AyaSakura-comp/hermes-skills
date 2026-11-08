@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: route-plan-whisper-encoder
+expected_outcome: |
+  A concrete, honest plan in Traditional Chinese for running the Whisper large-v3-turbo encoder
+  on this box's XDNA2 NPU: it compares the Triton / torch-xdna route with a hand-written fused
+  design, estimates the benefit from the hardware's measured limits (launch overhead, ~55 GB/s
+  DDR, ~51 TOPS int8 vs the CPU's 9.7 TOPS / 118 GB/s and the iGPU), names the existing
+  baselines (CPU, GPU, FLM's NPU whisper), says what must be measured first, and does not
+  promise unmeasured speedups.

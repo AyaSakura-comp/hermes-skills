@@ -40,6 +40,20 @@ service 也仍是 active，只有下一個請求才會重新載入 engine（一�
 需在該對話用模型選單改選。切換後不要跑 restart-piweb（會重建網頁容器，
 把熱部署的前端檔案還原掉），也不要重啟 piweb-worker。
 
+piscord 只有在 `PI_MODEL` 原本就是這兩個 Qwen 之一時才會跟著切；使用者另外指定的模型
+（例如 2026-10-31 起的 `lfm3-rocm/lfm3-1.7b`）腳本會保留不動、也不重啟 gateway。
+
+記憶體（2026-11-07 起 A3：`STRATA_COMPLEMENT_MAX_GIB=0`，Strata 從 ~70 GiB 降到 ~60 GiB，切換後 MemAvailable 約多 10 GiB；詳見 restart-service 的 Strata 專節；A3 寫在 `strata-iq3_s.json` 裡，切到 3.8 會自動套用，腳本切 3.8 和 `status` 都會印 `strata A3: on`，若 Strata 的 setup/update 把 `exe` 改回原版會印 WARNING）。以下為 A3 之前的紀錄：3.8 開好時（262K context + GPU 圖片 encoder，其他常駐服務照常跑）MemAvailable 只剩約 4 GB，
+earlyoom 在 3 GB 會開始 SIGTERM 其他程式（strata 是 OOMScoreAdjust -500，不會先被砍）。
+2026-10-31 開好兩分鐘內就掉到 2.4 GB，earlyoom 砍了 11 個 headless Chrome 分頁；停掉閒置的 `lfm3-xdna`
+（`systemctl --user stop`，約 5 GB；earlyoom 不會砍 llama-server）後回到 7.5 GB。切 3.8 前先空出約 5 GB。
+
+KV 快取（2026-11-07 起）：prefix-tree KV 快取**內建在 Strata 裡**（`serve/trie_kv.py`，drop-in `trie-front.conf` 的 ExecStart 帶 `--trie-kv`），
+Strata 直接聽 **0.0.0.0:8090**。所有 client（pi/piweb/piscord 的 `local-strata` `http://localhost:8090/v1`、HayAegis 的 `host.docker.internal:8090`）
+都會經過它，client 不用設定。舊的 `strata-trie-kv.service` proxy（:8090 → Strata :8089）已 **disabled**，`~/src/strata-trie-kv` 只留著回滾用
+（步驟寫在 drop-in 註解）。決策 log 還是 `~/.cache/llama-slots/trie-kv.jsonl`；`python3 ~/src/Strata/serve/trie_kv.py --tree` 看樹。
+namespace 改成看 engine 參數＋模型檔，改 env 或換 engine binary（例如 A3）不會再讓快取作廢。3.6（qwen-mtp, local-llama）沒有 KV manager。
+
 注意：piscord 各頻道若有 per-channel session 記住的模型，切換後該頻道可能仍沿用舊模型，
 需在該頻道用 `/model` 重選或開新 session。
 
