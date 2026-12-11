@@ -244,3 +244,24 @@ Roofline after V18: T2 `6,023 ms` (unchanged target), T3 `9,224 ms`; integration
   3-chunk pipeline (`qwen4_hc_upgm_model.py`, `EXTRA_MODE`).
 - Compare the model's makespan with the measured HC total, not with the sum of the measured buckets (the HC total
   holds ~28 ms of unattributed time per 21K prefill).
+
+## 9. Glue placement physics, PLE page faults, w14 calibration (12-12)
+
+- **Standalone NPU glue loses to the CPU unless it cuts bytes.** A glue kernel on the NPU moves the same bytes at the
+  NPU DDR hull `t = max(R/55.3, W/46, (R+W)/78)` plus `~0.5 ms` per launch; Zen 5 streams `~96 GB/s`. Qwen4 21K:
+  HC prep `1,103 ms` CPU vs `1,226 ms` NPU standalone (slower); GDN prep `314` vs `241` (`165` with a BFP16 hand-off
+  to `gdn_wy`); gated RMSNorm `241` vs `203` (`162` fused). Rank "move to the NPU" steps by fused bytes, not by CPU time.
+- **CPU work hidden behind an NPU kernel is not on the critical path.** The QSA indexer (`25.6 ms`/layer) overlaps
+  `w8_qsa_q` (`~17 ms`): an NPU indexer saves only the exposed `~8.6 ms`/layer minus its own NPU time.
+- **Look for host buffers filled per call and never read.** `set_input_kpool` filled a `224 MB` F16 pool mask
+  (one thread) + vector copy on every call although the NPU FA path never reads it: `-48 ms` per call.
+- **Zero-parameter laws for host refactors.** Fusing Q decode/norm/RoPE into the FA pack: CPU bytes removed from the
+  critical path / `96 GB/s` predicted `-100.4 ms`, measured `-104.5 ms`.
+- **Page-cache-resident tables are an environment term.** Qwen4 `per_layer_token_embd` is `10.7 GiB` (IQ4_NL hash
+  table); a 21K prompt touches `~338 K` pages. With `MemAvailable 8.5-10.7 GB` the gather ran `109-1,680 ms`
+  (page-cached `~20 ms`). Book the cached value in the roofline and report the excess apart; check `MemAvailable`
+  in every A/B record before trusting `emb+ple`.
+- **Stale CPU-stage constants.** `gdn_prep` ran `22 %` slower than in the 12-10 window with unchanged code while
+  `hc_prep` matched its 12-12 law: recalibrate CPU-stage laws in the same window as the A/B they explain.
+- **agy V17 QSA kernels at 21K** (kvi/q/idx/qm/fa/gate, standalone, MCE 17): `244.9 ms`/layer total vs the live
+  `~180 ms`; idx alone `50 ms`/layer (CPU `25.6`). Not usable except as a reference.
