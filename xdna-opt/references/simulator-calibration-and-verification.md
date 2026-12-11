@@ -1,0 +1,173 @@
+# `xdna2-pipe-sim` Calibration, Hardware Profiling & Verification Manual
+
+How to keep the real-ELF microarchitectural simulator locked within **`< 3.0%` per-bucket MAPE** and **`< 1.0%` E2E error** (ZERO per-op fudge factors!) across every optimization wave, plus mandatory accuracy & telemetry gates.
+
+---
+
+## 1. Mandatory Clean-Environment & Telemetry Checks (Before Every Measurement!)
+
+Strix Halo shares **one unified LPDDR5X fabric** and **one shared APU PPT governor** across CPU, GPU (`gfx1151`), and NPU (`AIE2P`). A background GPU job pulling `45–50 W` steals LPDDR5X bandwidth and adds `+40 to +170 ms` of false regression even when `gfx_act_pct` inside your own process is `0%`!
+
+Always verify BEFORE benchmarking:
+```bash
+# 1. Confirm 0 hanging NPU hw contexts
+/opt/xilinx/xrt/bin/xrt-smi examine -r aie-partitions
+
+# 2. Check competing host GPU load & idle APU PPT power (expect gpu=0, PPT < 20 W idle!)
+echo "gpu=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null)%"
+sensors 2>/dev/null | grep -E "PPT:|Tctl:"
+```
+Inside every benchmark, wrap the continuous wall-clock loop with `R.SmuMonitor(period=0.02)` and log:
+- `npuclk_mhz` (must sustain `1805–1810 MHz` DPM7; `< 1750 MHz` indicates PPT throttling!)
+- `fclk_mhz` (must sustain `2000 MHz`)
+- `socket_w` (expect `55–70 W` for Pure-NPU 20K E2E; `> 85 W` signals OpenMP 32T spin-burn or competing GPU job!)
+- `gfx_act_pct` (`<= 1.0%` = `0% GPU` idle floor)
+
+---
+
+## 2. Simulator Calibration Laws (`xdna2-pipe-sim/qwen4_v15_emulator.py`)
+
+### Unified Strix Halo Physical Parameters (ZERO Per-Op Fudge Factors!)
+| Parameter | Calibrated Value | Physical Source |
+|---|---:|---|
+| `f_core_ghz` | **`1.810 GHz`** | Sustained DPM7 clock via `SmuMonitor` |
+| `ddr_read_gbs` / `ddr_write_gbs` / `ddr_rw_sum_gbs` | **`55.3` / `46.0` / `78.0 GB/s`** | LPDDR5X convex hull (`alpha_rw=0.418, alpha_wr=0.180`) matches `gdn_wy` `SKIP_MAC` floor (`7.637 ms` vs `7.716 ms`, `1.0%`!) |
+| `mall_size_mb` / `mall_read_gbs` | **`32.0 MiB` / `150.0 GB/s`** | Working sets `< 32 MiB` (e.g. QSA V11/V12 2-KV-head `23.67 MB` BO) stay MALL-resident! |
+| `stream_bpc` / `lat_cascade_hop_cyc` | **`8.0 B/cyc` / `4.0 cyc`** | AXI4-Stream 64-bit (proven by `W8DBG=skip`: `8,448/8+42.7=1,098.7c`) / 512-bit horizontal cascade |
+| `dual_load_same_bank_cyc` / `cross_bank_cyc` | **`1.00` / `0.25 cyc`** | Exact ELF `nm -n` `4 × 16 KiB` L1 bank overlap (`p_same_bank = dot(fa, fb)`); `0.0` cross-bank for 256-bit `vldb.unpack` |
+| `t_launch_us(pdi_kb)` | **`105.0 + 107.0 + 1.680 × pdi_kb` µs** | Merged-ELF XRT dispatch + uC handshake + `595 MB/s` config-bus PDI DMA |
+| `cpu_npu_shared_ddr_gbs` | **`108.0 GB/s`** | Concurrent 16-core pinned Zen 5 AVX-512 + 8-Shim XDNA2 NPU shared LPDDR5X ceiling (matches all 3 overlap stages!) |
+| `cpu_gather_gbs` / `cpu_scatter_gbs` | **`105.0` / `60.0 GB/s`** | L3-tiled NT-store gather (only NT-write bytes hit DRAM!) / 4-YMM BFP16 scatter-reduce |
+
+### Real-ELF Disassembly Pitfalls to Watch During Simulator Calibration
+1. **Exact Trampoline-Loop CFG Parsing (V15 Fix for Rolled ASM!)**:
+   - In rolled ASM (`w8_mac`, `moe_w4_mac`, `moe_w4_mac_t`, `fa_hex_noncausal_asm`), `jnz r22, #tramp` executes `[prolog] + N * [body] + (N-1) * [trampoline] + [epilog]` (NOT `N * (all_bundles - 24)`!). Using exact CFG slicing directly captures `moe_w4_mac_t`'s peeled 4-stage rotating SwiGLU (`II=20`, `zloop=(80, 4)`) and avoids `+106 cyc/NW` trampoline double-counting!
+2. **ELF Symbol-Table L1 `4 × 16 KiB` Bank Overlap Extraction**:
+   - Parse `0x70000..0x7ffff` buffer ranges directly via `nm -n` on each compiled ELF to compute `p_same_bank(a1, w1)` / `p_same_bank(kv1, q1)`. Explains from pure L1 geometry why `moe_dn c3` (`a1` & `w1` share Banks 0 & 1) and `qsa_fa c0` (`kv1` & `q1` share Bank 2) incur same-bank stalls while `moe_gu c7` (`LDA ∩ LDB = ∅` in SwiGLU!) is near-collision-free.
+3. **Async `start_k()` PDI Overlap & L3-Tiled Gather DRAM Accounting**:
+   - Because `pyxrt.run.start()` is asynchronous, PDI config-bus DMA runs concurrently with CPU AVX-512 — never add `+ pdi_oh_ms` on top of `shared_ddr_ms`. Only the `188.7 MB` NT-store writes hit LPDDR5X during gather (`23.6 MB` source stays in Zen 5 L3).
+
+### Mandatory Re-Calibration Loop
+Whenever `|Sim - Silicon| > 3%` on any major bucket:
+1. **HALT optimization** — do NOT trust rankings from a miscalibrated simulator.
+2. Inspect `EventTime` / `EventPC` (`hw_trace_runner.py`), `llvm-objdump` ZLOOPs/spills, `nm -n` L1 bank maps, `mlir_parser.py` switchbox/BD/lock topology, or SMU telemetry to find the missing physical mechanism.
+3. Update the unified physical model (NEVER per-op magic constants!), re-run `qwen4_v15_emulator.py`, and confirm **`< 3.0%` bucket MAPE** and **`< 1.0%` E2E error** before picking the next optimization target!
+
+---
+
+## 3. Proven Qwen4-35B-A3B `L = 20,480` Silicon vs Simulator Reference (`V15`, 0% GPU)
+
+Source: [`qwen4_v15_20k_calibrated.json`](file:///home/chihmin/src/xdna2-pipe-sim/results/qwen4_v15_20k_calibrated.json) (`qwen4_v15_emulator.py` run time: `692 ms`):
+
+| Full-E2E Bucket (40 Layers, `L = 20,480`) | V9 Silicon | V14 Silicon | **V15 Silicon** | **V15 Real-ELF Sim** | Sim Err | Primary Roof |
+|---|---:|---:|---:|---:|---:|---|
+| `qsa_fa` (10L, V12 Fused `fa_hex_noncausal_asm`, MALL KV) | `3,345.3 ms` | `1,388.3 ms` | **`1,158.9 ms`** | `1,158.8 ms` | **`-0.0%`** | `R4_CORE_VLIW_HEX_ASM` |
+| `hc_fused` (40× P80 + 40× 2×P40 Shared-L1) | `2,872.0 ms`* | `899.2 ms` | **`894.6 ms`** | `881.2 ms` | `-1.5%` | `R1_DDR_DUPLEX_HC` |
+| `moe_gu` (40× 2×P1 `II=20` SwiGLU + gather H1) | `1,741.2 ms` | `885.7 ms` | **`806.4 ms`** | `802.0 ms` | `-0.5%` | `R4_TAIL_SWIGLU_VLIW` |
+| `gdn_qkv` (30L, `fill@4` P=80) | `1,350.0 ms`** | `733.1 ms` | **`716.8 ms`** | `715.9 ms` | **`-0.1%`** | `R4_CORE_VLIW` |
+| `moe_dn` (40× 2×P1 + scatter H0) | `907.6 ms` | `500.5 ms` | **`497.3 ms`** | `499.3 ms` | `+0.4%` | `R1_DDR_SHIM` + Overlap |
+| `attn_ssm_out1` (40L, `fill@4` P=80) | `580.0 ms` | `338.0 ms` | **`331.9 ms`** | `327.5 ms` | `-1.3%` | `R4_CORE_VLIW` |
+| `gdn_wy` (30L, V15 Fully-Fused ASM, `98.5%` DDR) | `466.4 ms` | `267.4 ms` | **`263.3 ms`** | `266.3 ms` | `+1.1%` | `R1_DDR_ASYM_DUPLEX` |
+| `qsa_qkv` (10L, `fill@4` P=80) | *(in gdn_qkv)** | `194.1 ms` | **`189.7 ms`** | `189.5 ms` | **`-0.1%`** | `R4_CORE_VLIW` |
+| `conv1d_k4_bfp` (30L, Direct BFP16) | `311.9 ms` | `160.3 ms` | **`158.6 ms`** | `160.8 ms` | `+1.4%` | `R1_DDR_DUPLEX` |
+| `hc_down_red` (40× P80 + 40× 2×P40 `V64b`) | *(in hc_fused)* | `129.3 ms` | **`128.4 ms`** | `126.1 ms` | `-1.8%` | `R1_DDR_READ` |
+| `shexp_rtr_gu` (40L, `fill@4` P=80) | `224.6 ms` | `119.6 ms` | **`116.9 ms`** | `114.9 ms` | `-1.7%` | `R4_CORE_VLIW` |
+| `glue_gather_ovl` (40× swiglu+shexp_dn ∥ H0) | `859.5 ms`*** | `125.9 ms` | **`110.2 ms`** | `109.6 ms` | `-0.5%` | Shared DDR Overlap (`108 GB/s`) |
+| **TOTAL Full-E2E (40L, 20,480 tok)** | `12,661.7 ms` (`1,617.5 tok/s`) | `5,742.1 ms` (`3,566.7 tok/s`) | **`5,373.7 ms` (`3,811.2 tok/s`)** | **`5,351.9 ms` (`3,826.7 tok/s`)** | **`-0.40%`** | **Bucket MAPE = `0.87%`** |
+| **TOTAL All-Compute (13 Ops, 20,480 tok)** | `12,068.4 ms` (`1,697.0 tok/s`) | `5,579.3 ms` (`3,670.7 tok/s`) | **`5,215.0 ms` (`3,927.1 tok/s`)** | **`5,198.0 ms` (`3,940.0 tok/s`)** | **`-0.33%`** | **Bucket MAPE = `1.25%`** |
+
+*\*V9 `dense_hc (1,266.8) + npu_resid_rms (1,605.2)`. \*\*V9 `dense_qkv` combined GDN+QSA QKV. \*\*\*V9 `glue_pack_ovl (331.3) + glue_moe_scat (299.0) + bo_sync (229.2)`.*
+
+---
+
+## 4. Mandatory Numerical Accuracy & Honest Benchmark Gates
+
+1. **Standalone FP32 Accuracy Gate** (BEFORE merging any new/edited kernel into the full ELF):
+   - Dense W8 / HC Fused / HC Reduce / Conv1d / SwiGLU / Scatter-Reduce: **`cos >= 0.9997`**, `nan = 0`, `inf = 0`.
+   - Causal QSA FlashAttention (`L >= 512`): **`min_cos >= 0.999`** across ALL 16 Q heads (including causal diagonal & final block).
+   - Chunked-WY GDN (`T = 512` exact per-token recurrence): **`min_cos >= 0.9995`** across checked heads, `nan = 0`.
+   - Routed MoE W4 (`mx4-g32`): **`cos_vs_quant >= 0.9999`**, `nan = 0`.
+2. **Honest Benchmark Hygiene**:
+   - Always use **cold 8-bank DRAM weight BOs** (cycling `w_banks[op][l % 8]`) and **10 independent cold QSA KV BOs** (`qsa_kv_bos[l // 4]`).
+   - Run **at least 2 consecutive continuous passes** (`--runs2`) after clock-ramp warmup and confirm BOTH passes hit target TPS with `gfx_act_pct <= 1.0%` and `npuclk >= 1800 MHz`.
+   - Always release XRT objects cleanly (`del runs, kernels, act_bos, w_banks, ctx, elf, dev`) and confirm clean `xrt-smi examine -r aie-partitions`.
+
+
+---
+
+## 5. Live `llama-server` V16 21K Calibration & Accuracy Reference (`qwen4_v16_llama_emulator.py`)
+
+Source: [`qwen4_v16_llama_21k_calibrated.json`](file:///home/chihmin/src/xdna2-pipe-sim/results/qwen4_v16_llama_21k_calibrated.json) (30 active ELFs out of 60 merged in `qwen4_llama_prefill_v16.elf`, `1.5 s` runtime, ZERO fudge factors):
+
+| Live `llama-server` V16 Subsystem (`L = 21,154`, 40L, `0% GPU`) | Pass 2 HW | Pass 4B HW | **Pass 4D Final HW** | **V16 Real-ELF Sim** | Sim Err | Primary Mechanism / Roof |
+|---|---:|---:|---:|---:|---:|---|
+| `hc` (80× `hc_prep`+`dn`+`mid`+`up`+`post`, FP16 `res_hc`) | `3,004.6 ms` | `2,595.4 ms` | **`2,460.0 ms`** | `2,477.8 ms` | `+0.7%` | Split-NT/`clflushopt` + 198 MB W→R turnaround |
+| `qsa_fa` (10× pack + V14.1 `qsa_fa_h224` masked ASM) | `1,916.7 ms` | `1,733.0 ms` | **`1,383.2 ms`** | `1,392.1 ms` | `+0.6%` | `R4_CORE_VLIW_V141_ASM` (`k_eff = 1.80` sync) |
+| `moe_gu` (40L, 417 dispatches across 10-tier dynamic ELFs) | `1,455.5 ms` | `1,491.6 ms` | **`1,343.1 ms`** | `1,308.8 ms` | `-2.6%` | `R4_TAIL_SWIGLU_VLIW` ∥ 16T gather |
+| `moe_dn` (40L, 10-tier ELFs ∥ Arch-Z pure-NT BF16) | `1,492.9 ms` | `1,538.3 ms` | **`1,014.1 ms`** | `1,012.2 ms` | **`-0.2%`** | Shared 108 GB/s DDR ∥ Arch-Z BF16 |
+| `gdn_qkv` (30× `w8_gdn_qkv_p84` + 16T `invalidate`) | `789.4 ms` | `788.0 ms` | **`796.3 ms`** | `791.6 ms` | `-0.6%` | `R4_CORE_VLIW` + 170 GB/s inv |
+| `shexp+rtr` (40× ShExp W8 ∥ router + bucket-0 prep) | `737.4 ms` | `535.7 ms` | **`499.5 ms`** | `498.8 ms` | **`-0.1%`** | `R4_CORE_VLIW` + router overlap |
+| `gdn_out` (30× norm+pack + `w8_out2k_p84` + S_final SDMA) | `509.4 ms` | `488.2 ms` | **`477.7 ms`** | `475.1 ms` | `-0.5%` | `R4_CORE_VLIW` + host gated norm |
+| `qsa_idx` (10× RoPE + SDMA KV + AVX-512 FP16 indexer) | `996.1 ms` | `829.1 ms` | **`386.3 ms`** | `385.8 ms` | **`-0.1%`** | Zen 5 AVX-512 FP16 + coalesced SDMA |
+| `gdn_wy` (30× `gdn_wy_c1344` stateful single-loop) | `355.6 ms` | `353.8 ms` | **`365.0 ms`** | `370.0 ms` | `+1.4%` | `R4_CORE_VLIW_WY` (`gdn_wy_step` wrapper) |
+| `gdn_prep` (30× conv1d + SiLU + L2norm + `QKi`/`VBi` pack) | `317.2 ms` | `280.6 ms` | **`248.0 ms`** | `243.7 ms` | `-1.7%` | Split-NT/`clflushopt` pack |
+| `qsa_unp+glue` (`qsa_fa_unp` 51.4 ms + 40L dispatch glue) | `297.2 ms` | `297.6 ms` | **`162.2 ms`** | `162.4 ms` | **`+0.1%`** | Host unpack + barrier glue |
+| `emb+ple` (Emb + 8T `madvise` PLE + 2× W8 NPU + post) | `1,565.1 ms` | `532.1 ms` | **`96.3 ms`** | `97.2 ms` | `+0.9%` | 8T `madvise` mmap prefetch (`16.3×`!) |
+| `qsa_out` (10× `w8_out2k_p84` + 16T `invalidate`) | `91.2 ms` | `91.1 ms` | **`92.8 ms`** | `91.4 ms` | `-1.5%` | `R4_CORE_VLIW` + 170 GB/s inv |
+| `comb+head` (Layer-39 FP32 flush + `hc_head` + `h_nextn`) | `44.6 ms` | `47.6 ms` | **`53.7 ms`** | `54.8 ms` | `+2.0%` | L39 direct FP32 flush + SDMA |
+| **Internal Trunk Total (40L, `21,154` tok)** | `13,697.2 ms` (`1,544 t/s`) | `11,471.3 ms` (`1,844 t/s`) | **`9,378.2 ms` (`2,255.6 t/s`)** | **`9,361.6 ms`** | **`-0.18%`** | **14-Bucket MAPE = `0.95%`** |
+| **Live HTTP E2E Total (incl. `blk.40` MTP-3 Pre)** | — | `11,982.1 ms` (`1,766 t/s`) | **`10,040.3 ms` (`2,107.7 t/s`)** | **`10,023.6 ms` (`2,111 t/s`)** | **`-0.17%`** | **`1.80×` vs V15 Single-Op (`1,173 t/s`)** |
+
+### Live `llama-server` Accuracy & Deployment Verification Gates
+1. **WikiText2 Perplexity Gates** (ALWAYS use default `f16` KV — do NOT pass `-ctk q8_0 -ctv q8_0`!):
+   ```bash
+   LLAMA_XDNA_FULL_PREFILL=1 LLAMA_XDNA_PREFILL=0 llama-perplexity \
+     -m <UD-Q4_K_M> -f wikitext2_test.txt -c 8192 -b 8192 -ub 512 --chunks 1 -ngl 99 -fa on  # Gate: <= 7.90 (Pass 4D: 7.8646)
+   LLAMA_XDNA_FULL_PREFILL=1 LLAMA_XDNA_PREFILL=0 llama-perplexity \
+     -m <UD-Q4_K_M> -f wikitext2_test.txt -c 512  -b 512  -ub 512 --chunks 8 -ngl 99 -fa on  # Gate: <= 7.55 (Pass 4D: 7.5120)
+   ```
+2. **Production Service Gates (`:8014` `qwen4-35b-npu-gpu.service`)**:
+   - `BATCH=24576`, `UBATCH=512`, `LLAMA_XDNA_FULL_PREFILL=1`, `LLAMA_XDNA_PREFILL=0`, `LLAMA_XDNA_FULL_PROFILE=0`.
+   - Confirm `gfx_act_med <= 1.0%` during 4K & 21K Prefill, `>= 100 tok/s` coherent 21K Warm-KV GPU MTP-3 Decode, and `MemAvailable >= 10 GiB` when co-resident with `:8011`.
+
+## 6. Live MoE Per-Bucket Model & the V16 -> V17 MoE Gap (`qwen4_moe_live_model.py`, 2026-12-11)
+
+**Lesson: before blaming routing skew for a live-vs-standalone gap, trace every launch.** Live V16 MoE took `2,346 ms` per 21K prefill vs `1,301 ms` standalone. Forcing balanced routing (`LLAMA_XDNA_MOE_ROUTE=uniform`) in the same server was slower (`2,406 ms`). The standalone number assumes exactly 320 tokens per expert per half, which gives 160 full launches and no padding. The real causes:
+
+| Term (21K, 40 layers) | V15 standalone | V16 live | V17 live (default) |
+|---|---:|---:|---:|
+| Useful token compute | 1,107 | 1,144 | 1,144 |
+| Padding (empty token slots) | 0 | 323 | 221 |
+| Launch fixed cost (GU `0.576` + DN `0.548` ms per bucket) + weight-stream floor | 167 | 548 | 452 |
+| GU/DN output invalidates | 0 | 153 | 138 |
+| Exposed host steps (Phase B unpack + repack + W_dn copy) | 0 | 159 | 151 |
+| **Measured MoE phases** | **1,301** | **2,346** | **2,098** |
+
+The **NPU launch law** fitted on live traces (no per-tier factors) is `t = fixed + NC x max(cap x t_tok + t_exp, t_w + a x cap x t_tok)`:
+- GU: `t_tok` 0.1142 us, `t_w` 18.9 us, `a` 0.38.
+- DN: `t_tok` 0.0548 us, `t_w` 9.4 us, `a` 0.43, `t_exp` 3.75 us.
+
+It is checked out of sample on the V15 NC=256 kernels (`-1.0..-3.9%`). Two consequences:
+- Back-to-back launches of the same kernel still pay the full fixed cost: 4 consecutive `b64p2` launches match the model to `0.3%`.
+- Overlap contention: CPU host steps `x1.04`, NPU DN `x1.03`, GU `x1.00`, because GU is MAC-bound and does not slow down under CPU DDR traffic.
+
+**V17 host-only fix** (`LLAMA_XDNA_MOE_SCHED=1`, `LLAMA_XDNA_MOE_PLAN=3`, now the defaults):
+- Repack GU->DN in Phase A slack.
+- Split experts into full X-token chunks and run a DP over the existing 10 tiers with the cost law above.
+- Order launches so that the cheapest bucket goes first. `prep_gu(0)` is exposed behind the 1.675 ms `w8_shexp_dn`; the DP order put a 3 ms `b64p2` prep there, which cost up to ~60 ms.
+
+Measured in one server window, 3 passes per config in a Latin square:
+- HTTP 21K: `10,078 -> 9,775 ms` (`2,100 -> 2,166 tok/s`).
+- Launches: `416 -> 293`.
+- The `moe_y_flat` sampled hash was identical in every pass.
+
+**Model accuracy:** MoE MAPE `0.90%` over 18 live passes.
+- Discard the first 21K pass of a window as a measurement; it includes BO allocation.
+- Validate a scheduling change by the **predicted change vs the measured change in the same window**: the trunk moves 1-4% between windows (background load).
+- HTTP SD per config is `110-250 ms`, so use >= 3 passes per config.
+
+Next items are model estimates that need new kernels (not measured):
+- Ragged kernels that skip padded rows: `~-110 ms`.
+- Adding NC 128/256 tiers and one fused GU+DN launch per bucket: MoE to `~1,840 ms`.
+
+**Safety:** on 2026-12-11 an NPU engine init (`~17 GB` into `host_only` BOs) next to a busy `:8011` hit a data fabric sync-flood reset of the whole machine. Gate the first prefill and every request on `:8011 /slots` idle, keep one engine init per window, guard MemAvailable, and check `journalctl -k -b 0 | grep -c "Hardware Error"` after each window.
