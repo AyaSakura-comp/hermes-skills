@@ -171,3 +171,33 @@ Next items are model estimates that need new kernels (not measured):
 - Adding NC 128/256 tiers and one fused GU+DN launch per bucket: MoE to `~1,840 ms`.
 
 **Safety:** on 2026-12-11 an NPU engine init (`~17 GB` into `host_only` BOs) next to a busy `:8011` hit a data fabric sync-flood reset of the whole machine. Gate the first prefill and every request on `:8011 /slots` idle, keep one engine init per window, guard MemAvailable, and check `journalctl -k -b 0 | grep -c "Hardware Error"` after each window.
+
+## 7. Live Roofline With the Unavoidable Overheads (`qwen4_live_roofline.py`, 2026-12-11)
+
+**Lesson: a standalone kernel benchmark is not the ceiling of the live server.** The V15 standalone `3,811 tok/s` ran with synthetic uniform routing and left out work that only the live server does: the MTP drafter layer, embedding + PLE, the head and the QSA indexer. Price the whole live prefill under one target design and report tiers:
+
+| Tier (21,162 tokens, every op on the NPU incl. the drafter layer) | Prefill | tok/s |
+|---|---:|---:|
+| T0 physics floor: each kernel at max(MAC peak, DDR roof) on essential bytes | `3,849 ms` | `5,498` |
+| T1 = T0 + unavoidable overheads | `4,490 ms` | `4,713` |
+| **T2 = best demonstrated kernels on this silicon + unavoidable** (realistic target) | **`6,026 ms`** | **`3,512`** |
+| Old roofline (V15 standalone, scaled) | `5,553 ms` | `3,811` |
+| T3 live V17 measured | `9,775 ms` | `2,165` |
+
+Count an overhead as unavoidable only if the host must do it or the array needs it. Price each one with a measured law:
+- **Runs:** each run costs `55 us` XRT + `107 us` + `1.68 us/KB` PDI + `80 us` completion. This matches the fitted MoE launch cost within `6 us`. The big kernels fill the 16 KiB program memory, so every op switch reloads it.
+- **MoE padding:** pad to the 32-row tile per expert. This is 2.3% with real routing.
+- **Gather (routing + token rows into expert order):** the shim DMA has no index lists. Hide it behind `swiglu` + `shexp_dn` and the GU runs.
+- **Combine (DN rows back to token order + 8-way sum):** the host does it at `60 GB/s` on 2,880 B per routed row (V15 rate). Pipeline it with the next HC in token chunks. The extra runs of that chunking are part of the cost.
+- **Host token lookups:** embedding + PLE.
+- **Overlap rule:** CPU and NPU share `108 GB/s`, so `T = max(T_npu, T_cpu, (B_npu + B_cpu) / 108 GB/s)`.
+
+The unavoidable cost at T2 is `581 ms`; at T1 it is larger (`641 ms`) because faster kernels hide less host work. Two checks:
+- With V15's own two-half schedule the MoE boundary model gives `140 ms` against `158.6 ms` measured (`-11.8%`).
+- Every subsystem must satisfy T2 <= measured.
+
+Remaining gaps:
+- **Integration gap** (T3 - T2 = `3,749 ms`, avoidable with today's kernels), ranked: HC `1,263`, MoE `789`, GDN `455`, QSA `394`, MTP drafter on GPU `324`, router/shared expert on CPU `276`, glue `110` ms.
+- **Kernel headroom** (T2 - T1 = `1,536 ms`, needs better kernels): QSA FA `588` (57.6% VMAC), MoE `373`, GDN `359` ms (`gdn_wy` moves about twice its essential bytes).
+
+**Honesty note:** the MTP drafter catch-up (`blk.40` over the whole prompt in `common/speculative.cpp`) runs on the GPU, about `0.55 s` of a 21K prompt. A `gfx_act` median of `1%` hides it, so "0% GPU" holds for the 40-layer trunk only.
