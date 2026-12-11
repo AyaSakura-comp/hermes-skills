@@ -232,3 +232,15 @@ Measurement hygiene learned here:
 
 Roofline after V18: T2 `6,023 ms` (unchanged target), T3 `9,224 ms`; integration gap `3,200 ms` (HC `863`, MoE `726`). **Correction:** most of this gap needs new or fused NPU kernels, not only host changes. The V15 `hc_fused` kernel computes a different HC (it cannot be dropped in), and two V17 fused HC kernels measured 1.75x slower than the split path.
 
+
+---
+
+## V18 hc_upgm calibration recipe (12-12)
+
+- Calibrate on the **sequential** arm (every step runs alone, so each bucket is one law): CPU step times of that window,
+  derive bandwidth (`105.7 GB/s`), and the live NPU extra over the standalone array law (`+0.15 / +0.33 ms` per 84
+  passes for `w8_hc_down2` / `hc_upgm`). Validate on the **pipelined** arm out of sample.
+- The live extra scales with passes (data), not with launches: per-pass `+1.5%` vs per-launch `+3.1%` on the
+  3-chunk pipeline (`qwen4_hc_upgm_model.py`, `EXTRA_MODE`).
+- Compare the model's makespan with the measured HC total, not with the sum of the measured buckets (the HC total
+  holds ~28 ms of unattributed time per 21K prefill).
