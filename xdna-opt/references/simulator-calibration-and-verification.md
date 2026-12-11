@@ -179,10 +179,11 @@ Next items are model estimates that need new kernels (not measured):
 | Tier (21,162 tokens, every op on the NPU incl. the drafter layer) | Prefill | tok/s |
 |---|---:|---:|
 | T0 physics floor: each kernel at max(MAC peak, DDR roof) on essential bytes | `3,849 ms` | `5,498` |
-| T1 = T0 + unavoidable overheads | `4,490 ms` | `4,713` |
-| **T2 = best demonstrated kernels on this silicon + unavoidable** (realistic target) | **`6,026 ms`** | **`3,512`** |
+| T1 = T0 + unavoidable overheads | `4,487 ms` | `4,716` |
+| **T2 = best demonstrated kernels on this silicon + unavoidable** (realistic target) | **`6,023 ms`** | **`3,513`** |
 | Old roofline (V15 standalone, scaled) | `5,553 ms` | `3,811` |
 | T3 live V17 measured | `9,775 ms` | `2,165` |
+| T3 live V18 measured (section 8) | `9,224 ms` | `2,294` |
 
 Count an overhead as unavoidable only if the host must do it or the array needs it. Price each one with a measured law:
 - **Runs:** each run costs `55 us` XRT + `107 us` + `1.68 us/KB` PDI + `80 us` completion. This matches the fitted MoE launch cost within `6 us`. The big kernels fill the 16 KiB program memory, so every op switch reloads it.
@@ -190,7 +191,7 @@ Count an overhead as unavoidable only if the host must do it or the array needs 
 - **Gather (routing + token rows into expert order):** the shim DMA has no index lists. Hide it behind `swiglu` + `shexp_dn` and the GU runs.
 - **Combine (DN rows back to token order + 8-way sum):** the host does it at `60 GB/s` on 2,880 B per routed row (V15 rate). Pipeline it with the next HC in token chunks. The extra runs of that chunking are part of the cost.
 - **Host token lookups:** embedding + PLE.
-- **Overlap rule:** CPU and NPU share `108 GB/s`, so `T = max(T_npu, T_cpu, (B_npu + B_cpu) / 108 GB/s)`.
+- **Overlap rule:** CPU and NPU share `109 GB/s` (measured in section 8; it was a `108 GB/s` estimate), so `T = max(T_npu, T_cpu, (B_npu + B_cpu) / 109 GB/s)`.
 
 The unavoidable cost at T2 is `581 ms`; at T1 it is larger (`641 ms`) because faster kernels hide less host work. Two checks:
 - With V15's own two-half schedule the MoE boundary model gives `140 ms` against `158.6 ms` measured (`-11.8%`).
@@ -201,3 +202,33 @@ Remaining gaps:
 - **Kernel headroom** (T2 - T1 = `1,536 ms`, needs better kernels): QSA FA `588` (57.6% VMAC), MoE `373`, GDN `359` ms (`gdn_wy` moves about twice its essential bytes).
 
 **Honesty note:** the MTP drafter catch-up (`blk.40` over the whole prompt in `common/speculative.cpp`) runs on the GPU, about `0.55 s` of a 21K prompt. A `gfx_act` median of `1%` hides it, so "0% GPU" holds for the 40-layer trunk only.
+
+## 8. Pipelined Live HC Step + Measured Shared DDR (V18, 2026-12-11)
+
+**Lesson: a CPU step and an NPU step on different token chunks can run at the same time.** The live HC step was serial: CPU prep -> NPU `w8_hc_down` -> CPU mid -> NPU `w8_hc_up` -> CPU post, all tokens each time, so one side always waited. Cut the tokens into 3 chunks of 32 passes on the P = 32 kernels and run the CPU steps of one chunk while the NPU runs another (one NPU run in flight). The rows are independent, so the result is bit-exact. Also keep the staged MoE DN rows in BFP16 (2,304 B/row) instead of BF16 (4,096 B/row): BFP16 -> BF16 is exact.
+
+A/B on one live server, 4 arms interleaved, 5 x 21K each, quiet-machine gate:
+
+| Arm | HTTP prefill | trunk | HC | MoE |
+|---|---:|---:|---:|---:|
+| serial (V17) | `9,854 ms` | `9,284` | `2,660` | `2,096` |
+| BFP16 rows | `9,701` | `9,135` | `2,557` | `2,080` |
+| HC pipeline | `9,283` | `8,714` | `2,116` | `2,095` |
+| **both (V18)** | **`9,224 ms`** | **`8,655`** | **`2,085`** | **`2,078`** |
+
+Laws found (all in `xdna2-pipe-sim`):
+- **Shared DDR is now measured:** fit `S` in `share = min(1, max(S, d_npu, d_cpu) / (d_npu + d_cpu))` on the pipeline arm: `109 GB/s` (a second window gave `114`). Out-of-sample check on the pipeline + BFP16 arm: `+0.9%`. Per step the split is off by about 10% (post slows more than its bandwidth share says, prep less).
+- **Decode cost eats part of a byte saving:** the 8-row MoE combine read runs at `106.3 GB/s` on BF16 rows (DDR bound) but `88.3 GB/s` on BFP16 rows (decode bound, 16 threads, microbenchmark). The saving is `2.1 ms` per combine, not the `2.9 ms` the bytes suggest.
+- **MoE unpack:** only `11%` of the per-row unpack cost scales with the staged-row size; the rest is reading the DN output.
+- **Fit host steps on the real profile, not on traffic guesses:** a fixed + per-token law per step from two prompt sizes. The older traffic laws put the res_hc read-modify-write in the wrong step and were 7% low.
+- The `+1.55 ms` W->R turnaround of `hc_down` (V16 law) is not in the V17 no-stall runs. About 1 run in 5 has a `+125..145 ms` stall instead (serial: inside the `hc_down` wait; pipeline: outside the timed steps). Not modeled yet.
+- Emulator vs the no-stall runs of all four arms: trunk `+0.4..+0.9%`, HC `-0.3..+0.8%`, MoE `+0.5%`.
+
+Measurement hygiene learned here:
+- **`gpu_busy_percent` can read 100% on an idle GPU** when a compute queue waits on a signal (GRBM shows the graphics pipe and CP compute busy, shader units idle). Gate on real shader work: `max(SPI, Texture Pipe)` from `amdgpu_top -J -n 1 -s 300`.
+- **One engine init per window:** switch the mode per request with a small control file read at the start of each call, so all arms share one server and one weight load, interleaved.
+- **Bit-exact check per call:** hash the trunk output (64 B at a rotating offset of every row). A logits hash is useless when the call has no output rows.
+- Gate each window: production engine idle, other GPU apps paused (check their queue first, always restart them), MemAvailable guard, and the `Hardware Error` count in the kernel log before and after.
+
+Roofline after V18: T2 `6,023 ms` (unchanged target), T3 `9,224 ms`; integration gap `3,200 ms` (HC `863`, MoE `726`). **Correction:** most of this gap needs new or fused NPU kernels, not only host changes. The V15 `hc_fused` kernel computes a different HC (it cannot be dropped in), and two V17 fused HC kernels measured 1.75x slower than the split path.
+

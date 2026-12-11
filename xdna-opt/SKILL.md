@@ -30,6 +30,7 @@ Proven end-to-end on **Qwen4-35B-A3B (40 layers = 30 GDN + 10 QSA, 256-expert to
     - **21K Live HTTP E2E (`prod`)**: **`10,040.3 ms` (`2,107.7 tok/s`, `1.80×` vs V15 Single-Op `1,172.5 tok/s`)** — Real-ELF Sim **`-0.17%` err**!
     - **4K Live HTTP E2E**: **`1,640–1,688 tok/s`** (`1.43×` vs V15 Single-Op `1,184 tok/s`).
   - **V17 MoE host fix (2026-12-11, `LLAMA_XDNA_MOE_SCHED=1` + `LLAMA_XDNA_MOE_PLAN=3`)**: live HTTP 21K `10,078 -> 9,775 ms` (`2,100 -> 2,166 tok/s`, same-window A/B, hash-identical); the live-vs-standalone MoE gap is launch count + padding, not routing skew. See `references/simulator-calibration-and-verification.md` section 6.
+  - **V18 HC pipeline + BFP16 staged rows (2026-12-11, default on; `LLAMA_XDNA_HC_PIPE=0` / `LLAMA_XDNA_MOE_FLAT_BFP=0` turn them off)**: CPU HC steps of one token chunk overlap the NPU runs of another; live HTTP 21K `9,854 -> 9,224 ms` (`2,148 -> 2,294 tok/s`, 4-arm interleaved A/B, trunk output hash identical). Shared CPU+NPU DDR measured at `109 GB/s`. See `references/simulator-calibration-and-verification.md` section 8.
   - **100% Untouched RDNA 3.5 GPU MTP-3 Decode**: **`109.5 tok/s`** (`acc 170/252 = 67.5%`).
   - **Record WikiText2 PPL Accuracy**: **`8×512 = 7.5120`** (`<= 7.55` PASS) and **`1×8192 = 7.8646`** (`<= 7.90` PASS), `0%` dropped MoE tokens.
 
@@ -58,7 +59,7 @@ Use `/usr/bin/python3` for `matplotlib` plotting (the NPU venv omits `matplotlib
 - **[references/simulator-calibration-and-verification.md](./references/simulator-calibration-and-verification.md)** — `xdna2-pipe-sim` calibration manual (`qwen4_v14_emulator.py`, `< 3%` bucket MAPE / `< 1%` E2E err with ZERO fudge factors), outer `RP`-pair SW-loop + SwiGLU ZLOOP accounting, competing host GPU detection, FP32 accuracy gates, and the full V9→V14 per-bucket reference table.
 
 ### Local Repos
-- **Simulator & Hardware Tracer**: `/home/chihmin/src/xdna2-pipe-sim` (`https://github.com/AyaSakura-comp/xdna2-pipe-sim`) — `spec_db.py`, `elf_analyzer.py`, `mlir_parser.py`, `pipeline_sim.py`, `qwen4_real_emulator.py`, `qwen4_v9_emulator.py`, `qwen4_v14_emulator.py`, `qwen4_v15_emulator.py`, `qwen4_v16_llama_emulator.py`, `qwen4_moe_live_model.py` (live MoE per-bucket law), `qwen4_live_roofline.py` (live roofline tiers: physics floor, + unavoidable overheads, demonstrated kernels), `plot_qwen4_v16_report.py`, `sim_moe_internal_pipeline.py`, `hw_trace_runner.py`.
+- **Simulator & Hardware Tracer**: `/home/chihmin/src/xdna2-pipe-sim` (`https://github.com/AyaSakura-comp/xdna2-pipe-sim`) — `spec_db.py`, `elf_analyzer.py`, `mlir_parser.py`, `pipeline_sim.py`, `qwen4_real_emulator.py`, `qwen4_v9_emulator.py`, `qwen4_v14_emulator.py`, `qwen4_v15_emulator.py`, `qwen4_v16_llama_emulator.py`, `qwen4_moe_live_model.py` (live MoE per-bucket law), `qwen4_live_roofline.py` (live roofline tiers: physics floor, + unavoidable overheads, demonstrated kernels), `qwen4_hc_pipeline_model.py` (HC chunk-pipeline schedule model with the shared-DDR law), `plot_qwen4_v16_report.py`, `sim_moe_internal_pipeline.py`, `hw_trace_runner.py`.
 - **Production Kernel Workspace**: `/home/chihmin/src/qwen4-npu-prefill` (`https://github.com/AyaSakura-comp/qwen4-npu-prefill`) — V4–V16 IRON designs, ASM generators (`gen_qsa_v12_asm.py` V14.1 bitwise-masked QSA ASM), C++ cores, `host_glue_2048.c`, `run_qwen4_20480_v15_npu_only.py`, `build_llama_prefill_v16_elf.py` (60-kernel merged ELF).
 - **Live Hybrid `llama.cpp` (`:8014`)**: `/home/chihmin/src/llama.cpp-qwen4-npu-gpu` (`https://github.com/AyaSakura-comp/llama.cpp-xdna-npu`, standalone repo separate from GPU `AyaSakura-comp/llama.cpp`) — `src/xdna-full-prefill-qwen4.cpp` (V16 Full-Trunk 0%-GPU Prefill: 60-kernel ELF, V14.1 QSA ASM, 10-tier dynamic MoE + Architecture Z lossless BF16, FP16 `res_hc` w/ L39 FP32 flush, 8T `madvise` PLE prefetch, split-NT + pipelined `clflushopt`) + untouched RDNA 3.5 GPU MTP-3 Decode.
 
@@ -72,11 +73,12 @@ Never optimize blindly. Execute this exact loop until the target TPS or calibrat
 1. Verify clean NPU partitions AND zero competing host GPU load BEFORE measuring:
    ```bash
    /opt/xilinx/xrt/bin/xrt-smi examine -r aie-partitions
-   echo "gpu=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null)%"
+   # real shader work; gpu_busy_percent can read 100% on an idle GPU (a compute queue waiting on a signal)
+   amdgpu_top -J -n 1 -s 300 | python3 -c "import json,sys; g=json.load(sys.stdin)['devices'][0]['GRBM']; print('gpu shader', max(g['Shader Processor Interpolator']['value'], g['Texture Pipe']['value']), '%')"
    sensors 2>/dev/null | grep -E "PPT:|Tctl:"
    ```
    Sample SMU (`npuclk_mhz`, `fclk_mhz`, `gfxclk_mhz`, `socket_w`, `gfx_act_pct`) via `R.SmuMonitor()` on every run.
-   - **Rule**: Watch `socket_w`, `npuclk_mhz`, and host `gpu_busy_percent`! A competing `45–50 W` GPU task or 32-thread OpenMP busy-spin steals LPDDR5X bandwidth and throttles `npuclk` (`1810 → < 1750 MHz`), creating `+40 to +170 ms` false regressions.
+   - **Rule**: Watch `socket_w`, `npuclk_mhz`, and real GPU shader activity (SPI / Texture Pipe, not `gpu_busy_percent`)! A competing `45–50 W` GPU task or 32-thread OpenMP busy-spin steals LPDDR5X bandwidth and throttles `npuclk` (`1810 → < 1750 MHz`), creating `+40 to +170 ms` false regressions.
    - **Rule**: Keep `0% GPU` (`gfx_act_pct <= 1.0%`, never import ROCm/HIP/GPU torch).
 2. Capture a full per-op continuous monotonic `time.perf_counter()` wall-clock breakdown over all layers using **cold 8-bank DRAM weights** and **independent cold KV BOs** across ≥ 2 consecutive passes after clock-ramp warmup.
 
