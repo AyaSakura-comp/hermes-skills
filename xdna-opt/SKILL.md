@@ -31,6 +31,7 @@ Proven end-to-end on **Qwen4-35B-A3B (40 layers = 30 GDN + 10 QSA, 256-expert to
     - **4K Live HTTP E2E**: **`1,640–1,688 tok/s`** (`1.43×` vs V15 Single-Op `1,184 tok/s`).
   - **V17 MoE host fix (2026-12-11, `LLAMA_XDNA_MOE_SCHED=1` + `LLAMA_XDNA_MOE_PLAN=3`)**: live HTTP 21K `10,078 -> 9,775 ms` (`2,100 -> 2,166 tok/s`, same-window A/B, hash-identical); the live-vs-standalone MoE gap is launch count + padding, not routing skew. See `references/simulator-calibration-and-verification.md` section 6.
   - **V18 HC pipeline + BFP16 staged rows (2026-12-11, default on; `LLAMA_XDNA_HC_PIPE=0` / `LLAMA_XDNA_MOE_FLAT_BFP=0` turn them off)**: CPU HC steps of one token chunk overlap the NPU runs of another; live HTTP 21K `9,854 -> 9,224 ms` (`2,148 -> 2,294 tok/s`, 4-arm interleaved A/B, trunk output hash identical). Shared CPU+NPU DDR measured at `109 GB/s`. See `references/simulator-calibration-and-verification.md` section 8.
+  - **V20-V22 (2026-12-12, lean test server, interleaved A/B)**: GDN gated RMSNorm on the NPU (`gdn_onorml`, hi/lo bf16 products, PPL `5.4536 -> 5.4476`) and the LUT tables of `gdn_onorml` / `hc_upgml` sent by DMA instead of as PDI `.data` (bit-identical): 21K HTTP `8,172 -> 8,023 ms` (`2,638 tok/s`). Live roofline T2 = `5,814 ms` (`3,640 tok/s`); `xdna2-pipe-sim` README section 16.
   - **100% Untouched RDNA 3.5 GPU MTP-3 Decode**: **`109.5 tok/s`** (`acc 170/252 = 67.5%`).
   - **Record WikiText2 PPL Accuracy**: **`8×512 = 7.5120`** (`<= 7.55` PASS) and **`1×8192 = 7.8646`** (`<= 7.90` PASS), `0%` dropped MoE tokens.
 
@@ -95,7 +96,7 @@ Run `elf_analyzer.py`, `mlir_parser.py`, and `qwen4_v14_emulator.py` on the exac
    - Replace `V64f` (4-reg) with `V64b` (1-reg) to kill stack spills (`88 → 12`).
    - Hand-schedule rolled (`< 2.5 KB` `.o`) Zero-QEY / 5-accumulator `II=6` ASM respecting hardware FIFO pinning (`lf0→p0, lf1→p1, sf→p2`).
 5. **`R5_MAC` (59.31 TFLOPS Silicon Peak)**: `32 cores × 1,024 FLOPs/cyc × 1.81 GHz`. Once `VMAC% > 75–85%`, only algorithmic FLOP reduction (causal skipping, pruning) helps.
-6. **`R6_PDI_XRT` (Control-Plane PDI Config DMA + XRT Tax)**: `t = 105.0 + 107.0 + 1.680 × pdi_kb` µs (`595 MB/s` config bus). Fix by single-launch `L=20,480` merged ELF (`5.3×` fewer reloads), rolled ASM `< 2.5 KB`, operator fusion, and `-Os` on cold C++ helpers.
+6. **`R6_PDI_XRT` (Control-Plane PDI Config DMA + XRT Tax)**: `t = 105.0 + 107.0 + 1.680 × (pdi_kb - data_kb) + 1.14 × data_kb` µs (`595 MB/s` config bus; core `.data` such as LUT tables is part of the PDI and goes at `1.14 µs/KB`). Every merged-ELF launch rewrites the PDI. Fix by single-launch `L=20,480` merged ELF (`5.3×` fewer reloads), rolled ASM `< 2.5 KB`, operator fusion, `-Os` on cold C++ helpers, and tables by DMA into `mem_bank`-pinned Buffers instead of initialized data (`qwen4_pdi_tax.py` lists the reload time per kernel).
 
 ### Step 3 — Audit Compiled Object / ELF ISA Immediately (Before Silicon!)
 After EVERY Peano compile, inspect disassembly with `llvm-objdump` & `elf_analyzer.py` (exact commands in [references/aie2p-vliw-asm-playbook.md](./references/aie2p-vliw-asm-playbook.md)):
